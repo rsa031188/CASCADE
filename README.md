@@ -21,6 +21,7 @@ This README is the operational documentation for the repository. It describes th
 - [Production deployment](#production-deployment)
 - [Hostinger Web/Cloud deployment](#hostinger-webcloud-deployment)
 - [Generic Linux deployment](#generic-linux-deployment)
+- [Windows desktop application (Electron)](#windows-desktop-application-electron)
 - [Containers and process managers](#containers-and-process-managers)
 - [Database, backups, and upgrades](#database-backups-and-upgrades)
 - [HTTP API](#http-api)
@@ -120,6 +121,16 @@ SQLite file with WAL enabled
 ```
 
 The application is deliberately designed for **one Node.js process and one SQLite file**. Do not run multiple replicas against the same SQLite database file. SQLite is suitable for a small deployment with a persistent, writable filesystem; it is not a shared database service for horizontal scaling.
+
+### Optional Windows desktop distribution
+
+The current repository is a web application. It does **not** yet contain an Electron
+main process, preload bridge, desktop lifecycle integration, or Windows installer
+configuration. An Electron wrapper can reuse the existing Express application and
+serve the same built frontend locally, but it requires the changes and packaging
+steps documented in [Windows desktop application (Electron)](#windows-desktop-application-electron).
+Until those steps are implemented and tested, the supported way to run CASCADE is
+through a browser connected to the Node.js server.
 
 ### Persistence model
 
@@ -402,6 +413,265 @@ curl -fsS http://127.0.0.1:3000/healthz
 
 Put Nginx, Caddy, or another trusted reverse proxy in front of the process and configure TLS. Forward the original HTTPS scheme so secure cookies and proxy behavior remain correct. Do not expose the internal Node port unnecessarily.
 
+## Windows desktop application (Electron)
+
+### Current implementation status
+
+**Status: planning and integration guide — not implemented in this ZIP.**
+
+The ZIP supplied for this review contains the web application, Express server,
+React/Vite frontend, SQLite database layer, and tests. It does **not** contain an
+Electron dependency, desktop entry point, preload script, Electron Builder
+configuration, installer assets, or a Windows installer. No `.exe` installer can
+be built from this repository as-is.
+
+This section defines a safe integration path. Treat the commands and code changes
+below as a build plan, not as evidence that the desktop application has already
+been implemented or verified. The existing web deployment must continue to work
+unchanged when desktop mode is not enabled.
+
+### Target runtime architecture
+
+The proposed Windows application has three parts:
+
+1. **Electron main process** — owns the application window, starts and stops the
+   local backend, chooses an available loopback port, and stores application data
+   under Electron's per-user `userData` directory.
+2. **Existing CASCADE backend** — runs as a child utility process using the
+   Electron-compatible Node runtime. It remains responsible for Express, sessions,
+   authorization, migrations, and SQLite.
+3. **BrowserWindow** — opens the existing CASCADE interface at the local address.
+   Renderer JavaScript must not receive Node.js access or database credentials.
+
+```text
+Windows desktop executable
+  └── Electron main process
+        ├── BrowserWindow (context isolation enabled)
+        │     └── http://127.0.0.1:<selected-port>
+        └── utility process
+              └── server.js (Express)
+                    ├── dist/ and existing static pages
+                    ├── REST API and sessions
+                    └── SQLite database
+                          └── %APPDATA%/CASCADE/ (userData)
+```
+
+The desktop backend must bind only to `127.0.0.1`; it must not expose the local
+server to the LAN. The port should be selected dynamically rather than assuming
+that port `3000` is free. The main process should wait for `/healthz` (and preferably
+`/readyz`) before opening the application window, show a useful startup error if
+the backend fails, and stop the backend cleanly when the desktop application exits.
+
+### Requirements and dependencies
+
+- Windows 10 or later, 64-bit, for the initial installer target.
+- Node.js `22.x` for development and packaging, matching the repository's
+  `engines` declaration and `.nvmrc`.
+- npm and the existing project dependencies installed from `package-lock.json`.
+- Electron, Electron Builder, and `@electron/rebuild` added as development
+  dependencies during the integration work.
+- A Windows code-signing certificate is recommended for public distribution.
+  Unsigned installers may display Windows SmartScreen warnings.
+
+The repository currently has no Electron packages in `package.json` and no desktop
+build scripts. Add them only as part of the implementation, then commit the updated
+`package-lock.json` together with `package.json`.
+
+### Required project additions
+
+A reasonable initial layout is:
+
+```text
+desktop/
+├── main.cjs                 Electron main process
+├── preload.cjs              Minimal, allow-listed renderer bridge (if needed)
+├── prepare-backend.cjs      Copies the production backend into a staging folder
+├── assets/
+│   ├── icon.ico             Windows application/installer icon
+│   └── icon.png             Source artwork for the icon
+└── backend/                 Generated staging directory; do not hand-edit
+```
+
+The Electron Builder configuration should package the Electron main/preload files
+as the desktop application and place the staged backend in the application's
+`resources` directory (for example, `resources/backend`). The backend staging
+folder must include the runtime files the existing server expects relative to
+`__dirname`, including `server.js`, `schema.sql`, `dist/`, `legacy/`,
+`organization.html`, `superadmin.html`, and the required image/static assets.
+Include the production dependencies required by `server.js`, especially
+`better-sqlite3`, in that staged backend. Do not copy the user's database, `.env`,
+logs, `.git`, development dependencies, or temporary test databases into the
+installer.
+
+### Backend changes required before desktop mode can run
+
+The current `server.js` always binds to `0.0.0.0` and uses `isProduction` directly
+for secure session cookies. It currently does not read a `HOST` environment
+variable or a desktop-mode flag. Therefore, merely setting `HOST=127.0.0.1` from
+Electron will **not** restrict the listener, and production-mode cookies over the
+local HTTP connection will be marked `Secure`.
+
+Implement and test the following changes in `server.js`:
+
+1. Define a validated host setting, defaulting to the current production behavior:
+   `const host = process.env.HOST || '0.0.0.0';`
+2. When `CASCADE_DESKTOP=1`, require `HOST=127.0.0.1` (reject other values) and
+   bind with `app.listen(port, host, ...)`. Update the bind-error message to print
+   the selected host. Keep `0.0.0.0` as the default for normal hosting.
+3. Introduce one cookie-security variable, for example:
+   `const secureCookies = isProduction && process.env.CASCADE_DESKTOP !== '1';`
+   Use it consistently for the client session cookie, Superadmin session cookie,
+   and every matching `clearCookie` option. Do not weaken cookies for hosted
+   production deployments. `httpOnly`, `sameSite`, session storage, and the
+   two-hour Superadmin session policy must remain intact.
+4. Continue requiring a unique `SESSION_SECRET` of at least 32 characters in
+   production. The Electron main process must generate a cryptographically random
+   secret once, persist it in the per-user application data directory, and reuse
+   it on subsequent launches. Never generate a new secret on every launch, or
+   existing signed sessions will become invalid. Do not embed a shared secret in
+   the installer or source repository.
+5. Set `DATABASE_PATH` to an absolute path inside `app.getPath('userData')`, for
+   example `.../CASCADE/cascade.sqlite`. Do not write the database next to the
+   installed executable or inside `Program Files`, where normal users may not
+   have write permission. Keep the existing SQLite WAL, migration, and single-
+   process assumptions.
+6. Pass a dynamically selected `PORT`, `HOST=127.0.0.1`,
+   `CASCADE_DESKTOP=1`, `NODE_ENV=production`, `SESSION_SECRET`, and the absolute
+   `DATABASE_PATH` to the backend process. Ensure the main process probes only the
+   loopback address and does not expose the secret to the renderer.
+
+The backend already provides `GET /healthz` and `GET /readyz`, uses
+`DATABASE_PATH`, validates production `SESSION_SECRET`, and closes the HTTP server
+and SQLite database on `SIGTERM`/`SIGINT`. These existing behaviors are useful for
+the desktop wrapper, but the host binding and cookie behavior described above must
+be changed and covered by tests first.
+
+### Electron security requirements
+
+- Create the window with `contextIsolation: true`, `nodeIntegration: false`, and
+  `sandbox: true` where compatible with the selected Electron version.
+- Use a preload bridge only if the UI needs desktop-specific capabilities. Expose
+  narrow, named operations through `contextBridge`; never expose `ipcRenderer`,
+  `require`, filesystem access, arbitrary IPC, or the database to page scripts.
+- Keep the renderer on the exact local origin selected by the main process. Deny
+  unexpected navigation and new-window requests; open approved external HTTP/HTTPS
+  links through the operating system browser after validating the protocol.
+- Restrict backend binding to loopback and use a random available port. Do not use
+  a fixed, publicly reachable network interface.
+- Keep `webSecurity` enabled. Do not disable Chromium security checks to make the
+  local application work.
+- Do not load remote scripts or remote application code in the desktop renderer.
+- Handle backend startup failure, child-process exit, window close, application
+  quit, and interrupted database shutdown explicitly.
+
+### Build and package workflow
+
+The following is the intended workflow after the Electron files and backend changes
+have been implemented. It is not currently executable against this ZIP because
+those files and scripts do not yet exist.
+
+1. Install the desktop build dependencies as development dependencies:
+
+   ```bash
+   npm install --save-dev electron electron-builder @electron/rebuild
+   ```
+
+2. Add the Electron entry point and Builder configuration to `package.json`.
+   Keep the existing web scripts (`dev`, `build`, `start`, and `test`) working.
+   Add separate scripts such as `desktop:prepare`, `desktop:rebuild-native`,
+   `desktop:dir`, and `desktop:dist` only after their referenced scripts exist.
+
+3. Build the production frontend:
+
+   ```bash
+   npm ci
+   npm run build
+   ```
+
+4. Run the backend-staging script. It should copy only the runtime files listed
+   above and install production dependencies in the staging directory using the
+   lockfile. It must not copy `.env`, local SQLite files, `node_modules` from the
+   development tree, or test artifacts.
+
+5. Rebuild native dependencies for the exact Electron version being packaged.
+   `better-sqlite3` contains a native binary and must match Electron's ABI and the
+   target architecture. Use `@electron/rebuild` against the staged backend's
+   `node_modules` and verify that the resulting `.node` binary loads inside the
+   packaged Electron runtime. A successful ordinary `npm install` under Node.js
+   does not prove Electron compatibility.
+
+6. Configure Electron Builder for a Windows x64 NSIS installer. The configuration
+   should identify `desktop/main.cjs` as the Electron entry point, include the
+   preload file and package metadata, include the staged backend as an extra
+   resource, unpack native `.node` files if any are placed inside ASAR, and create
+   Start Menu/Desktop shortcuts. Preserve user data on application updates and
+   normal uninstallation unless the user explicitly chooses to remove it.
+
+7. Generate and include a valid Windows `.ico` application icon. Do not simply
+   rename a PNG file to `.ico`; create a real multi-resolution ICO asset.
+
+8. Build the installer using the final package script (for example,
+   `npm run desktop:dist`). The expected output is a Windows installer under the
+   configured release directory. The exact filename depends on the package name,
+   version, and Builder configuration.
+
+### Release verification checklist
+
+Do not distribute the installer until all of these checks pass on a clean Windows
+machine or clean Windows VM:
+
+- Installer completes without requiring Git Bash, a globally installed Node.js,
+  or a pre-existing CASCADE checkout.
+- Start Menu and optional Desktop shortcuts launch the app.
+- A second launch focuses the existing window or is handled by the single-instance
+  policy; it does not start a second backend against the same SQLite file.
+- Backend binds only to `127.0.0.1`; verify it is not listening on `0.0.0.0` or
+  the machine's LAN address.
+- The selected port is available and the UI opens only after readiness succeeds.
+- Registration, login, logout, persistent-session option, workspace operations,
+  invitations, role restrictions, Superadmin TOTP, and organization pages work.
+- Client and Superadmin cookies work over loopback HTTP in desktop mode while
+  retaining their intended `httpOnly` and `sameSite` settings.
+- `cascade.sqlite`, WAL/SHM files, and the persistent session secret are stored
+  under the current user's Electron `userData` directory and survive app updates.
+- `better-sqlite3` loads successfully in the packaged app; database migrations,
+  integrity check, WAL writes, restart, and clean shutdown work.
+- The app works offline after installation and does not depend on the source ZIP,
+  Git Bash, or an external Node.js installation.
+- External links open in the system browser; arbitrary renderer navigation is
+  blocked; no Node.js or filesystem APIs are exposed to the renderer.
+- Upgrade installation preserves user data. Uninstall behavior is documented and
+  tested. Backup and restore instructions are provided to users.
+- Startup errors and backend crashes produce a useful message rather than a blank
+  window or indefinite loading screen.
+
+### User data, backup, and uninstall
+
+The installed program and user data must be kept separate. The program files belong
+under the normal Windows installation location; mutable data belongs under
+`app.getPath('userData')`. The exact directory should be displayed in an
+About/Diagnostics screen or documented for support. Back up the SQLite database
+using SQLite's online backup API or after a clean shutdown; copying only the main
+`.sqlite` file while WAL writes are active can omit recent transactions. Include
+any required session-secret file in a protected backup only if restoring sessions
+is desired; otherwise, users can sign in again after restoration.
+
+The installer should not silently delete the database during an application
+upgrade. If uninstall offers a “remove user data” option, make it explicit and
+explain that it permanently removes workspaces and accounts stored on that PC.
+
+### Desktop-specific troubleshooting
+
+| Symptom | Likely cause | Check |
+| --- | --- | --- |
+| Window stays on a loading screen | Backend failed to start or readiness probe failed | Inspect backend logs and `/healthz`/`/readyz`; show the startup error in the UI. |
+| `EADDRINUSE` | Fixed port already in use | Select an ephemeral loopback port and pass it to the backend. |
+| Login appears to succeed but session is lost | Production cookie marked `Secure` on local HTTP | Confirm the desktop-only cookie flag is used consistently. |
+| `better-sqlite3` module load error | Native module built for Node.js instead of Electron, or wrong architecture | Rebuild for the exact Electron version and Windows architecture. |
+| Database cannot be created | Database path points into the installation directory or directory is not writable | Use the Electron `userData` path and verify it is writable. |
+| Data disappears after update | Database stored inside the install/package directory | Keep all mutable data outside the application resources. |
+| Port is reachable from another device | Backend bound to `0.0.0.0` or LAN interface | Enforce and test `127.0.0.1` in desktop mode. |
+
 ## Containers and process managers
 
 The repository includes a `Procfile` containing `web: npm start` for platforms that recognize Procfiles. It does not include a Dockerfile because the target deployment is a managed Node.js application, but the runtime contract for a container is:
@@ -621,6 +891,7 @@ Cascade/
 ├── LICENSE                 MIT license
 ├── tests/
 │   └── server.test.js      Startup and end-to-end API tests
+├── desktop/                (not present yet) planned Electron wrapper/build files
 └── README.md               Project and deployment documentation
 ```
 
@@ -635,6 +906,7 @@ Not implemented in this version:
 - Password recovery and email verification.
 - Dedicated administrative audit events.
 - Native mobile applications.
+- Electron desktop wrapper and Windows installer (the integration plan is documented above, but no Electron files or installer are included in this repository snapshot).
 - A production-grade public authentication abuse-prevention layer.
 
 The application is ready for a controlled single-instance deployment when the database filesystem is persistent, the process is protected by HTTPS, secrets are configured outside the repository, and backups are operated and tested.
